@@ -1,0 +1,228 @@
+import os
+import re
+import sys
+import cv2
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from typing import Optional, List, Tuple
+
+def add_region_column(
+    df: pd.DataFrame,
+    x_col: str = "Rat_X",
+    y_col: str = "Rat_Y",
+    img_w: int = 1176,
+    img_h: int = 712,
+    region_w: int = 196,
+    region_h: int = 356,
+    start_index: int = 0,
+    out_col: str = "region_id",
+) -> pd.DataFrame:
+    df[out_col] = np.nan
+    
+    # --- DEBUGGING LINE ---
+    if x_col not in df.columns or y_col not in df.columns:
+        print(f"⚠️  WARNING: Could not find columns '{x_col}' and/or '{y_col}'.")
+        print(f"Available columns are: {list(df.columns)[:10]} ...")
+        return df
+
+    valid_rows = df[x_col].notna() & df[y_col].notna()
+    
+    # --- DEBUGGING LINE ---
+    print(f"🔍 Found {valid_rows.sum()} rows with valid {x_col} and {y_col} coordinates out of {len(df)} total rows.")
+
+    if valid_rows.any():
+        n_cols = img_w // region_w  
+        n_rows = img_h // region_h  
+
+        x = np.clip(df.loc[valid_rows, x_col].to_numpy(), 0, img_w - 1)
+        y = np.clip(df.loc[valid_rows, y_col].to_numpy(), 0, img_h - 1)
+
+        col = (x // region_w).astype(int)
+        row = (y // region_h).astype(int)
+
+        region_id = (row * n_cols + col + start_index).astype(int)
+        df.loc[valid_rows, out_col] = region_id
+
+    return df
+
+def _natural_key(s: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.findall(r'\d+|\D+', s)]
+
+def find_video_for_region(region_idd: int | str, video_dir: str | Path) -> Optional[Path]:
+    region_id = int(region_idd) + 1
+    video_dir = Path(video_dir)
+    
+    if region_id < 10:
+        pattern = f"eye0{region_id}*.mp4"
+    else:
+        pattern = f"eye{region_id}*.mp4"
+        
+    matches = sorted(video_dir.rglob(pattern), key=lambda p: _natural_key(p.name))
+    return matches[0] if matches else None
+
+def extract_frame_from_video(video_path: Path, frame_idx: int) -> Tuple[bool, Optional[np.ndarray], Optional[str]]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return False, None, f"Could not open video: {video_path}"
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    if frame_idx < 0 or frame_idx >= total_frames:
+        cap.release()
+        return False, None, f"Frame index {frame_idx} out of range [0, {total_frames-1}] for {video_path.name}"
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+    ok, frame = cap.read()
+    cap.release()
+
+    if not ok or frame is None:
+        return False, None, f"Failed to read frame {frame_idx} from {video_path.name}"
+    return True, frame, None
+
+def extract_video_from_df(
+    df: pd.DataFrame,
+    video_dir: str | Path,
+    output_video: str | Path,
+    region_col: str = "region_id",
+    filename_col: Optional[str] = None,
+    fps: float = 30.0,
+    fourcc_str: str = "mp4v",
+) -> Path:
+    if region_col not in df.columns:
+        raise ValueError(f"Missing required column '{region_col}' in DataFrame.")
+
+    video_dir = Path(video_dir)
+    output_video = Path(output_video)
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+
+    errors: list[str] = []
+    writer: Optional[cv2.VideoWriter] = None
+    target_size: Optional[Tuple[int, int]] = None
+
+    total_rows = len(df)
+    bar_length = 30 
+    
+    # --- DEBUGGING COUNTERS ---
+    skipped_nan_count = 0
+    frames_written = 0
+
+    for i, (row_idx, row) in enumerate(df.iterrows(), start=1):
+        try:
+            region_id = row[region_col]
+
+            if pd.isna(region_id):
+                skipped_nan_count += 1
+                continue
+            
+            region_id = int(region_id)
+            frame_idx = int(row_idx)
+
+            if filename_col and filename_col in df.columns and pd.notna(row.get(filename_col)):
+                candidate = Path(row[filename_col])
+                video_path = candidate if candidate.is_absolute() else (video_dir / candidate)
+                if not video_path.exists():
+                    video_path = find_video_for_region(region_id, video_dir)
+            else:
+                video_path = find_video_for_region(region_id, video_dir)
+
+            if video_path is None or not video_path.exists():
+                errors.append(f"[Row {row_idx}] No video found for region_id={region_id}")
+                continue
+
+            ok, frame_bgr, err = extract_frame_from_video(video_path, frame_idx)
+            if not ok or frame_bgr is None:
+                errors.append(f"[Row {row_idx}] {err}")
+                continue
+
+            if region_id > 5:
+                frame_bgr = cv2.flip(frame_bgr, 0)
+
+            h, w = frame_bgr.shape[:2]
+
+            if writer is None:
+                target_size = (w, h)
+                fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+                writer = cv2.VideoWriter(str(output_video), fourcc, fps, target_size)
+                if not writer.isOpened():
+                    raise IOError(f"Could not open VideoWriter for {output_video}")
+
+            if (w, h) != target_size:
+                frame_bgr = cv2.resize(frame_bgr, target_size)
+
+            writer.write(frame_bgr)
+            frames_written += 1
+
+        finally:
+            progress = i / total_rows
+            filled = int(bar_length * progress)
+            bar = "#" * filled + "-" * (bar_length - filled)
+            sys.stdout.write(f"\rProcessing rows: [{bar}] {progress*100:5.1f}%")
+            sys.stdout.flush()
+
+    if writer is not None:
+        writer.release()
+
+    if total_rows > 0:
+        sys.stdout.write("\n")
+        
+    # --- DEBUGGING SUMMARY ---
+    print(f"\n--- EXTRACTION SUMMARY ---")
+    print(f"Total rows in CSV: {total_rows}")
+    print(f"Rows skipped (no region_id): {skipped_nan_count}")
+    print(f"Frames successfully written: {frames_written}")
+    print(f"--------------------------\n")
+
+    if errors:
+        print("Some items could not be processed:")
+        for e in errors[:10]:
+            print("  -", e)
+        if len(errors) > 10:
+            print(f"  ... and {len(errors)-10} more")
+
+    return output_video
+
+
+# --- MAIN WRAPPER FUNCTION ---
+
+def process_tracking_data(ip_folder: str, op_folder: str, csv_filename: Optional[str] = None):
+    ip_path = Path(ip_folder)
+    op_path = Path(op_folder)
+    
+    op_path.mkdir(parents=True, exist_ok=True)
+    
+    if csv_filename:
+        csv_file = Path(csv_filename)
+    else:
+        csv_files = list(op_path.rglob("*_Full.csv")) + list(ip_path.rglob("*_Full.csv"))
+        if not csv_files:
+            raise FileNotFoundError(f"No CSV file found in {ip_path} or {op_path}.")
+        csv_file = csv_files[0]
+        
+    print(f"Found tracking data: {csv_file}")
+    
+    df = pd.read_csv(csv_file)
+    print(f"📊 CSV loaded successfully. Shape: {df.shape}")
+    
+    df = add_region_column(df)
+    
+    output_vid_path = op_path / "collected_frames.mp4"
+    print(f"Sourcing videos from: {ip_path}")
+    print(f"Exporting compiled video to: {output_vid_path}\n")
+    
+    out_vid = extract_video_from_df(
+        df=df,
+        video_dir=ip_path,
+        output_video=output_vid_path,
+        region_col="region_id",
+        fps=30.0,
+    )
+    
+    print("\nSuccessfully wrote video to:", out_vid)
+    return out_vid
+
+if __name__ == "__main__":
+    IP_FOLDER = "/Users/sachuriga/Desktop/Test4Deeplabctu_HM/ip3"
+    OP_FOLDER = "/Users/sachuriga/Desktop/Test4Deeplabctu_HM/op3"
+    
+    process_tracking_data(IP_FOLDER, OP_FOLDER)
