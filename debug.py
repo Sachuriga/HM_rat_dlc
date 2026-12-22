@@ -1,3 +1,4 @@
+import argparse
 import os
 import re
 import sys
@@ -222,7 +223,10 @@ def process_tracking_data(ip_folder: str, op_folder: str, csv_filename: Optional
     return out_vid
 
 if __name__ == "__main__":
-    IP_FOLDER = "/Users/sachuriga/Desktop/Test4Deeplabctu_HM/ip3"
-    OP_FOLDER = "/Users/sachuriga/Desktop/Test4Deeplabctu_HM/op3"
+    parser = argparse.ArgumentParser(description="Build one video that follows the rat across the cameras.")
+    parser.add_argument("input_folder", help="folder with the eye*.mp4 videos")
+    parser.add_argument("output_folder", help="folder for collected_frames.mp4")
+    parser.add_argument("--csv", help="tracking CSV (default: first *_Full.csv in the output or input folder)")
+    args = parser.parse_args()
     
-    process_tracking_data(IP_FOLDER, OP_FOLDER)
+    process_tracking_data(args.input_folder, args.output_folder, args.csv)

@@ -22,14 +22,14 @@ The image is divided into 6 x 2 regions, one per camera. Frames from the second 
 
 ## Usage
 
-Set `IP_FOLDER` (input) and `OP_FOLDER` (output) at the bottom of the script, then run:
-
 ```bash
-python src/tracking_eyes.py
+python src/tracking_eyes.py /path/to/input /path/to/output
 ```
+
+The tracking file is searched for in both folders. Use `--csv` to choose one yourself.
 
 The result is saved as `collected_frames.mp4` in the output folder. Press `q` in the
 preview window to stop early and keep the frames written so far.
 
-`debug.py` does the same without the preview window and prints extra information, such as
+`debug.py` takes the same arguments and does the same without the preview window and prints extra information, such as
 how many rows had no position.
